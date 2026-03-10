@@ -170,6 +170,7 @@ class ZImagePipeline(DiffusionPipeline, ZImageLoraLoaderMixin, FromSingleFileMix
         prompt_embeds: Optional[List[torch.FloatTensor]] = None,
         negative_prompt_embeds: Optional[torch.FloatTensor] = None,
         max_sequence_length: int = 512,
+        keep_padding: bool = False,
     ):
         prompt = [prompt] if isinstance(prompt, str) else prompt
         prompt_embeds = self._encode_prompt(
@@ -177,6 +178,7 @@ class ZImagePipeline(DiffusionPipeline, ZImageLoraLoaderMixin, FromSingleFileMix
             device=device,
             prompt_embeds=prompt_embeds,
             max_sequence_length=max_sequence_length,
+            keep_padding=keep_padding,
         )
 
         if do_classifier_free_guidance:
@@ -190,10 +192,15 @@ class ZImagePipeline(DiffusionPipeline, ZImageLoraLoaderMixin, FromSingleFileMix
                 device=device,
                 prompt_embeds=negative_prompt_embeds,
                 max_sequence_length=max_sequence_length,
+                keep_padding=keep_padding,
             )
         else:
             negative_prompt_embeds = []
         return prompt_embeds, negative_prompt_embeds
+
+    def _is_transformer_compiled(self) -> bool:
+        # torch.compile wraps modules with OptimizedModule, which exposes `_orig_mod`.
+        return hasattr(self.transformer, "_orig_mod")
 
     def _encode_prompt(
         self,
@@ -201,6 +208,7 @@ class ZImagePipeline(DiffusionPipeline, ZImageLoraLoaderMixin, FromSingleFileMix
         device: Optional[torch.device] = None,
         prompt_embeds: Optional[List[torch.FloatTensor]] = None,
         max_sequence_length: int = 512,
+        keep_padding: bool = False,
     ) -> List[torch.FloatTensor]:
         device = device or self._execution_device
 
@@ -242,7 +250,12 @@ class ZImagePipeline(DiffusionPipeline, ZImageLoraLoaderMixin, FromSingleFileMix
         embeddings_list = []
 
         for i in range(len(prompt_embeds)):
-            embeddings_list.append(prompt_embeds[i][prompt_masks[i]])
+            # Keep a static caption sequence length under torch.compile so varying text lengths
+            # do not trigger shape-specialized graphs in the transformer path.
+            if keep_padding:
+                embeddings_list.append(prompt_embeds[i])
+            else:
+                embeddings_list.append(prompt_embeds[i][prompt_masks[i]])
 
         return embeddings_list
 
@@ -414,6 +427,7 @@ class ZImagePipeline(DiffusionPipeline, ZImageLoraLoaderMixin, FromSingleFileMix
         self._interrupt = False
         self._cfg_normalization = cfg_normalization
         self._cfg_truncation = cfg_truncation
+        keep_prompt_padding = self._is_transformer_compiled()
         # 2. Define call parameters
         if prompt is not None and isinstance(prompt, str):
             batch_size = 1
@@ -441,6 +455,7 @@ class ZImagePipeline(DiffusionPipeline, ZImageLoraLoaderMixin, FromSingleFileMix
                 negative_prompt_embeds=negative_prompt_embeds,
                 device=device,
                 max_sequence_length=max_sequence_length,
+                keep_padding=keep_prompt_padding,
             )
 
         # 4. Prepare latent variables
